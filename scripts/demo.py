@@ -112,9 +112,7 @@ def patch_price(erp_url, product_id, price, expected_version):
             try:
                 version = int(detail["currentPriceVersion"])
             except (TypeError, ValueError) as error:
-                raise DemoError(
-                    f"ERP вернул некорректную версию: {_short_body(body)}"
-                ) from error
+                raise DemoError(f"ERP вернул некорректную версию: {_short_body(body)}") from error
             continue
         if status == 409 and isinstance(detail, str):
             raise PriceUnchanged(detail)

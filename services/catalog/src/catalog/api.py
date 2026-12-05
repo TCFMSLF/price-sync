@@ -72,9 +72,7 @@ SessionDep = Annotated[Session, Depends(get_session)]
 
 def _get_lag_tracker(request: Request) -> LagHistoryTracker:
     if not hasattr(request.app.state, "lag_tracker"):
-        request.app.state.lag_tracker = LagHistoryTracker(
-            maxlen=settings.lag_history_window_size
-        )
+        request.app.state.lag_tracker = LagHistoryTracker(maxlen=settings.lag_history_window_size)
     return request.app.state.lag_tracker
 
 
@@ -94,9 +92,7 @@ def _compute_stats(session: Session) -> tuple[int, int, int, LatencyStats | None
     processed = session.scalar(select(func.count()).select_from(ProcessedEvent)) or 0
     applied = (
         session.scalar(
-            select(func.count())
-            .select_from(ProcessedEvent)
-            .where(ProcessedEvent.applied.is_(True))
+            select(func.count()).select_from(ProcessedEvent).where(ProcessedEvent.applied.is_(True))
         )
         or 0
     )
@@ -195,9 +191,7 @@ def get_monitoring(
     lag_snapshot = _get_lag_reader(request)()
 
     if lag_snapshot is not None:
-        lag_history = (
-            tracker.record(lag_snapshot.total_lag) if record_lag else tracker.snapshot()
-        )
+        lag_history = tracker.record(lag_snapshot.total_lag) if record_lag else tracker.snapshot()
         consumer_lag_out = ConsumerLagOut(
             topic=lag_snapshot.topic,
             consumerGroup=lag_snapshot.consumer_group,

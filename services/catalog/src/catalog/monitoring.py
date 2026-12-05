@@ -176,7 +176,7 @@ def is_lag_growing(
     if len(lag_history) < checks + 1:
         return False, 0
 
-    recent = list(lag_history[-(checks + 1):])
+    recent = list(lag_history[-(checks + 1) :])
     strictly_growing = all(recent[i] > recent[i - 1] for i in range(1, len(recent)))
     delta = recent[-1] - recent[0]
     return strictly_growing and delta >= max(1, min_delta), max(0, delta)
