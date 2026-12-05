@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     alert_lag_growth_checks: int = 2
     alert_lag_growth_min_delta: int = 1
     lag_history_window_size: int = 20
+    catalog_api_url: str = "http://127.0.0.1:8001"
+    catalog_ui_host: str = "127.0.0.1"
+    catalog_ui_port: int = 8002
+    catalog_ui_refresh_seconds: float = 1.0
 
 
 settings = Settings()
