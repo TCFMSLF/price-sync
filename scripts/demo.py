@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 import sys
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from urllib.parse import urlsplit
 
-DEFAULT_ERP_URL = "http://localhost:8000"
-DEFAULT_CATALOG_URL = "http://localhost:8001"
+DEFAULT_ERP_URL = "http://127.0.0.1:8000"
+DEFAULT_CATALOG_URL = "http://127.0.0.1:8001"
 DEFAULT_PRODUCT = "SKU-001"
 REQUEST_TIMEOUT_SECONDS = 10.0
 MAX_PATCH_ATTEMPTS = 3
-CATALOG_POLL_INTERVAL_SECONDS = 0.1
+CATALOG_POLL_INTERVAL_SECONDS = 0.005
+
+_CONNECTIONS: dict[tuple[str, str], HTTPConnection] = {}
 
 
 class DemoError(RuntimeError):
@@ -40,23 +43,50 @@ def _short_body(body):
     return json.dumps(body, ensure_ascii=False)[:300]
 
 
+def _get_connection(parsed):
+    key = (parsed.scheme, parsed.netloc)
+    conn = _CONNECTIONS.get(key)
+    if conn is None:
+        cls = HTTPSConnection if parsed.scheme == "https" else HTTPConnection
+        conn = cls(parsed.hostname, parsed.port, timeout=REQUEST_TIMEOUT_SECONDS)
+        _CONNECTIONS[key] = conn
+    return conn
+
+
+def _reset_connection(parsed):
+    key = (parsed.scheme, parsed.netloc)
+    conn = _CONNECTIONS.pop(key, None)
+    if conn is not None:
+        conn.close()
+
+
 def request_json(method, url, payload=None):
     data = None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "Connection": "keep-alive"}
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     if method.upper() == "PATCH":
         headers["X-Correlation-ID"] = str(uuid.uuid4())
 
-    request = Request(url, data=data, headers=headers, method=method.upper())
-    try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            return response.status, _decode_body(response.read())
-    except HTTPError as error:
-        return error.code, _decode_body(error.read())
-    except (URLError, OSError, ValueError) as error:
-        raise DemoError(f"Сервис недоступен: {url}: {error}") from error
+    parsed = urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    for attempt in range(2):
+        conn = _get_connection(parsed)
+        try:
+            conn.request(method.upper(), path, body=data, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, _decode_body(raw)
+        except (HTTPException, OSError, ValueError) as error:
+            _reset_connection(parsed)
+            if isinstance(error, TimeoutError) or attempt == 1:
+                raise DemoError(f"Сервис недоступен: {url}: {error}") from error
+
+    raise DemoError(f"Сервис недоступен: {url}")
 
 
 def patch_price(erp_url, product_id, price, expected_version):
@@ -82,7 +112,9 @@ def patch_price(erp_url, product_id, price, expected_version):
             try:
                 version = int(detail["currentPriceVersion"])
             except (TypeError, ValueError) as error:
-                raise DemoError(f"ERP вернул некорректную версию: {_short_body(body)}") from error
+                raise DemoError(
+                    f"ERP вернул некорректную версию: {_short_body(body)}"
+                ) from error
             continue
         if status == 409 and isinstance(detail, str):
             raise PriceUnchanged(detail)
@@ -120,6 +152,21 @@ def wait_for_catalog(catalog_url, product_id, version, timeout=10.0):
     )
 
 
+def summarize_ms(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    p95_idx = max(0, math.ceil(0.95 * len(ordered)) - 1)
+    p99_idx = max(0, math.ceil(0.99 * len(ordered)) - 1)
+    return {
+        "avgMs": sum(ordered) / len(ordered),
+        "p95Ms": ordered[p95_idx],
+        "p99Ms": ordered[p99_idx],
+        "maxMs": ordered[-1],
+        "sampleSize": len(ordered),
+    }
+
+
 def _parse_price(value, label):
     try:
         return Decimal(str(value))
@@ -139,12 +186,20 @@ def run_change(args):
     started = time.monotonic()
 
     response = patch_price(args.erp_url, args.product, price, args.expected_version)
+    erp_committed = time.monotonic()
     version = _response_version(response)
+    erp_commit_ms = (erp_committed - started) * 1000
     print("ERP: " + json.dumps(response, ensure_ascii=False))
 
     catalog = wait_for_catalog(args.catalog_url, args.product, version)
-    elapsed_ms = (time.monotonic() - started) * 1000
-    print(f"Каталог: {json.dumps(catalog, ensure_ascii=False)}; ожидание {elapsed_ms:.0f} мс")
+    catalog_ready = time.monotonic()
+    api_e2e_ms = (catalog_ready - erp_committed) * 1000
+    total_ms = (catalog_ready - started) * 1000
+    print(
+        f"Каталог: {json.dumps(catalog, ensure_ascii=False)}; "
+        f"фиксация ERP={erp_commit_ms:.1f} мс, "
+        f"ERP->CatalogAPI={api_e2e_ms:.1f} мс, итого={total_ms:.1f} мс"
+    )
 
 
 def run_measure(args):
@@ -153,9 +208,12 @@ def run_measure(args):
 
     price = _parse_price(args.start_price, "стартовая цена")
     expected_version = 1
+    erp_commit_samples = []
+    api_e2e_samples = []
 
     for index in range(args.count):
         applied_price = price
+        t_start = time.monotonic()
         try:
             response = patch_price(
                 args.erp_url,
@@ -165,6 +223,7 @@ def run_measure(args):
             )
         except PriceUnchanged:
             applied_price = price + Decimal("0.01")
+            t_start = time.monotonic()
             response = patch_price(
                 args.erp_url,
                 args.product,
@@ -172,29 +231,59 @@ def run_measure(args):
                 expected_version,
             )
 
+        t_erp_committed = time.monotonic()
         version = _response_version(response)
         wait_for_catalog(args.catalog_url, args.product, version)
+        t_catalog_ready = time.monotonic()
+
+        erp_ms = (t_erp_committed - t_start) * 1000
+        api_ms = (t_catalog_ready - t_erp_committed) * 1000
+        erp_commit_samples.append(erp_ms)
+        api_e2e_samples.append(api_ms)
+
         expected_version = version
         price = applied_price + Decimal("1.00")
-        print(f"{index + 1}/{args.count}: цена {applied_price:.2f}, версия {version}")
+        print(
+            f"{index + 1}/{args.count}: цена {applied_price:.2f}, версия {version} "
+            f"(ERP={erp_ms:.1f} мс, ERP->API={api_ms:.1f} мс)"
+        )
 
-    status, body = request_json("GET", f"{args.catalog_url.rstrip('/')}/stats")
+    erp_summary = summarize_ms(erp_commit_samples)
+    api_summary = summarize_ms(api_e2e_samples)
+
+    status, body = request_json("GET", f"{args.catalog_url.rstrip('/')}/monitoring")
+    if status == 404:
+        status, body = request_json("GET", f"{args.catalog_url.rstrip('/')}/stats")
     if status != 200 or not isinstance(body, dict):
         raise DemoError(f"Каталог вернул статистику HTTP {status}: {_short_body(body)}")
 
     latency = body.get("latency")
     if not isinstance(latency, dict):
         raise DemoError("В статистике нет данных о задержке")
-    required = {"p95Ms", "avgMs", "maxMs", "sampleSize"}
+    required = {"p95Ms", "p99Ms", "avgMs", "maxMs", "sampleSize"}
     if not required.issubset(latency):
         raise DemoError(f"В статистике нет полей задержки: {_short_body(latency)}")
 
-    print("latency: " + json.dumps(latency, ensure_ascii=False))
     print(
-        "p95={p95Ms} мс, avg={avgMs:.1f} мс, max={maxMs} мс, sampleSize={sampleSize}".format(
-            **latency
-        )
+        "ERP commit: avg={avgMs:.1f} мс, p95={p95Ms:.1f} мс, "
+        "p99={p99Ms:.1f} мс, max={maxMs:.1f} мс, sampleSize={sampleSize}".format(**erp_summary)
     )
+    print(
+        "ERP -> Catalog API: avg={avgMs:.1f} мс, p95={p95Ms:.1f} мс, "
+        "p99={p99Ms:.1f} мс, max={maxMs:.1f} мс, sampleSize={sampleSize}".format(**api_summary)
+    )
+    print(
+        "Catalog DB (occurredAt -> processed_at): "
+        "avg={avgMs:.1f} мс, p95={p95Ms} мс, p99={p99Ms} мс, "
+        "max={maxMs} мс, sampleSize={sampleSize}".format(**latency)
+    )
+
+    lag = body.get("consumerLag")
+    if isinstance(lag, dict):
+        print(f"Consumer Lag: total={lag.get('totalLag')} (group={lag.get('consumerGroup')})")
+    alerts = body.get("alerts")
+    if isinstance(alerts, list):
+        print(f"Alerts ({len(alerts)}): {json.dumps(alerts, ensure_ascii=False)}")
 
 
 def _add_common_arguments(parser):

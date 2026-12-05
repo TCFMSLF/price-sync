@@ -1,6 +1,7 @@
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from catalog.models import Product
 
@@ -27,6 +28,7 @@ class ProductOut(BaseModel):
 
 class LatencyStats(BaseModel):
     p95Ms: int
+    p99Ms: int
     avgMs: float
     maxMs: int
     sampleSize: int
@@ -38,3 +40,57 @@ class StatsResponse(BaseModel):
     skipped: int
     failed: int
     latency: LatencyStats | None
+
+
+class PartitionLagOut(BaseModel):
+    partition: int
+    currentOffset: int
+    endOffset: int
+    lag: int
+
+
+class ConsumerLagOut(BaseModel):
+    topic: str
+    consumerGroup: str
+    totalLag: int
+    partitions: list[PartitionLagOut]
+    measuredAt: datetime
+
+
+class AlertThresholdsOut(BaseModel):
+    p99LatencyMs: float
+    consumerLagThreshold: int
+    lagGrowthChecks: int
+    lagGrowthMinDelta: int
+
+
+class AlertThresholdsUpdate(BaseModel):
+    p99LatencyMs: float | None = Field(default=None, gt=0)
+    consumerLagThreshold: int | None = Field(default=None, ge=0)
+    lagGrowthChecks: int | None = Field(default=None, ge=1)
+    lagGrowthMinDelta: int | None = Field(default=None, ge=1)
+
+
+class AlertOut(BaseModel):
+    code: Literal[
+        "p99_latency_exceeded",
+        "consumer_lag_growing",
+        "consumer_lag_threshold_exceeded",
+    ]
+    severity: Literal["warning", "critical"]
+    message: str
+    currentValue: float
+    threshold: float
+
+
+class MonitoringResponse(BaseModel):
+    status: Literal["ok", "alert"]
+    processed: int
+    applied: int
+    skipped: int
+    failed: int
+    latency: LatencyStats | None
+    consumerLag: ConsumerLagOut | None
+    lagHistory: list[int]
+    thresholds: AlertThresholdsOut
+    alerts: list[AlertOut]

@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     consumer_poll_timeout_seconds: float = 0.05
     consumer_stall_timeout_seconds: float = 60.0
     latency_window_size: int = 100
+    alert_p99_latency_ms: float = 200.0
+    alert_consumer_lag_threshold: int = 50
+    alert_lag_growth_checks: int = 2
+    alert_lag_growth_min_delta: int = 1
+    lag_history_window_size: int = 20
 
 
 settings = Settings()

@@ -1,4 +1,6 @@
 import logging
+import os
+import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -201,18 +203,36 @@ def consume_once(
     return result
 
 
+def _on_assign(_consumer: Consumer, partitions: list[TopicPartition]) -> None:
+    assigned = [(tp.topic, tp.partition, tp.offset) for tp in partitions]
+    logger.info("consumer partitions assigned: %s", assigned)
+
+
+def _on_revoke(_consumer: Consumer, partitions: list[TopicPartition]) -> None:
+    revoked = [(tp.topic, tp.partition) for tp in partitions]
+    logger.info("consumer partitions revoked: %s", revoked)
+
+
 def create_consumer() -> Consumer:
+    client_id = f"{settings.kafka_consumer_group}-{socket.gethostname()}-{os.getpid()}"
     consumer = Consumer(
         {
             "bootstrap.servers": settings.kafka_bootstrap_servers,
             "group.id": settings.kafka_consumer_group,
-            "client.id": settings.kafka_consumer_group,
+            "client.id": client_id,
             "auto.offset.reset": "earliest",
             "enable.auto.commit": False,
             "enable.auto.offset.store": False,
         }
     )
-    consumer.subscribe([settings.kafka_topic_price_updates])
+    try:
+        consumer.subscribe(
+            [settings.kafka_topic_price_updates],
+            on_assign=_on_assign,
+            on_revoke=_on_revoke,
+        )
+    except TypeError:
+        consumer.subscribe([settings.kafka_topic_price_updates])
     return consumer
 
 
