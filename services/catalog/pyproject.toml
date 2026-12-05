@@ -6,6 +6,8 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "confluent-kafka>=2.16.1",
     "fastapi>=0.163.1",
+    "httpx>=0.28.1",
+    "nicegui>=4.1.0",
     "psycopg[binary]>=3.3.9",
     "pydantic>=2.14.3",
     "pydantic-settings>=2.16.3",
