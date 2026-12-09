@@ -59,7 +59,7 @@ def test_list_products(api_client: TestClient, db_session: Session, sample_produ
     db_session.add(
         Product(
             id="SKU-002",
-            name="Чай черный, 500 г",
+            name="Коврик для фитнеса, 180 см",
             price=Decimal("799.00"),
             currency="RUB",
         )
@@ -71,7 +71,7 @@ def test_list_products(api_client: TestClient, db_session: Session, sample_produ
     assert response.status_code == 200
     body = response.json()
     assert [item["id"] for item in body] == ["SKU-001", "SKU-002"]
-    assert body[0]["name"] == "Кофе в зернах, 1 кг"
+    assert body[0]["name"] == "Мяч футбольный, размер 5"
     assert body[0]["price"] == "1299.00"
     assert body[0]["currency"] == "RUB"
     assert body[0]["priceVersion"] == 1
@@ -83,7 +83,7 @@ def test_get_product(api_client: TestClient, sample_product: Product):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["name"] == "Кофе в зернах, 1 кг"
+    assert body["name"] == "Мяч футбольный, размер 5"
     assert body["price"] == "1299.00"
 
 

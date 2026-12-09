@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     outbox_poll_interval_seconds: float = 0.05
     outbox_retry_max_seconds: float = 30.0
     seed_file: str = "data/products.json"
+    erp_api_url: str = "http://127.0.0.1:8000"
+    erp_ui_host: str = "127.0.0.1"
+    erp_ui_port: int = 8003
+    erp_ui_refresh_seconds: float = 2.0
+    publisher_mode: str = "python"
 
 
 settings = Settings()

@@ -1,21 +1,21 @@
 [
   {
     "id": "SKU-001",
-    "name": "Кофе в зернах, 1 кг",
+    "name": "Мяч футбольный, размер 5",
     "price": "1299.00",
     "currency": "RUB",
     "priceVersion": 1
   },
   {
     "id": "SKU-002",
-    "name": "Чай черный, 500 г",
+    "name": "Коврик для фитнеса, 180 см",
     "price": "799.00",
     "currency": "RUB",
     "priceVersion": 1
   },
   {
     "id": "SKU-003",
-    "name": "Какао, 250 г",
+    "name": "Скакалка скоростная, 3 м",
     "price": "499.00",
     "currency": "RUB",
     "priceVersion": 1

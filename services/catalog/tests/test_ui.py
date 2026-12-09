@@ -6,7 +6,7 @@ def test_catalog_price_tracker_highlights_and_expires_changes():
     initial = [
         {
             "id": "SKU-001",
-            "name": "Кофе",
+            "name": "Мяч футбольный",
             "price": "1299.00",
             "currency": "RUB",
             "priceVersion": 1,
@@ -22,7 +22,7 @@ def test_catalog_price_tracker_highlights_and_expires_changes():
     updated = [
         {
             "id": "SKU-001",
-            "name": "Кофе",
+            "name": "Мяч футбольный",
             "price": "1399.00",
             "currency": "RUB",
             "priceVersion": 2,

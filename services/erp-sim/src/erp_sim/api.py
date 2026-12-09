@@ -3,11 +3,13 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from erp_sim.api_schemas import PriceChangeRequest, PriceChangeResponse
+from erp_sim.api_schemas import OutboxEventOut, PriceChangeRequest, PriceChangeResponse, ProductOut
 from erp_sim.db import SessionLocal, init_db
+from erp_sim.models import OutboxEvent, Product
 from erp_sim.service import (
     PriceUnchangedError,
     PriceVersionConflictError,
@@ -30,16 +32,38 @@ def get_session() -> Iterator[Session]:
         yield session
 
 
+SessionDep = Annotated[Session, Depends(get_session)]
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/products", response_model=list[ProductOut])
+def list_products(session: SessionDep) -> list[ProductOut]:
+    products = session.scalars(select(Product).order_by(Product.id)).all()
+    return [ProductOut.from_model(product) for product in products]
+
+
+@app.get("/outbox", response_model=list[OutboxEventOut])
+def list_outbox(
+    session: SessionDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 20,
+) -> list[OutboxEventOut]:
+    events = session.scalars(
+        select(OutboxEvent)
+        .order_by(OutboxEvent.created_at.desc(), OutboxEvent.id.desc())
+        .limit(limit)
+    ).all()
+    return [OutboxEventOut.from_model(event) for event in events]
 
 
 @app.patch("/products/{product_id}/price", response_model=PriceChangeResponse)
 def update_price(
     product_id: str,
     request: PriceChangeRequest,
-    session: Annotated[Session, Depends(get_session)],
+    session: SessionDep,
     correlation_id: Annotated[UUID | None, Header(alias="X-Correlation-ID")] = None,
 ) -> PriceChangeResponse:
     try:

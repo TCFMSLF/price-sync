@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -135,3 +136,88 @@ def test_health(api_client: TestClient):
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_list_products_returns_sorted_products(api_client: TestClient, db_session: Session):
+    db_session.add_all(
+        [
+            Product(
+                id="SKU-002",
+                name="Коврик для фитнеса, 180 см",
+                price=Decimal("799.00"),
+                currency="RUB",
+                price_version=1,
+            ),
+            Product(
+                id="SKU-001",
+                name="Мяч футбольный, размер 5",
+                price=Decimal("1299.00"),
+                currency="RUB",
+                price_version=2,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    response = api_client.get("/products")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["id"] for item in body] == ["SKU-001", "SKU-002"]
+    assert body[0]["price"] == "1299.00"
+    assert body[0]["priceVersion"] == 2
+    assert body[1]["price"] == "799.00"
+
+
+def test_list_outbox_returns_recent_events_and_statuses(
+    api_client: TestClient, db_session: Session
+):
+    now = datetime.now(UTC)
+    published_id = uuid4()
+    error_id = uuid4()
+    pending_id = uuid4()
+
+    db_session.add_all(
+        [
+            OutboxEvent(
+                id=published_id,
+                aggregate_type="product",
+                aggregate_id="SKU-001",
+                event_type="price.changed",
+                payload={"payload": {"oldPrice": "100.00", "newPrice": "110.00"}},
+                created_at=now - timedelta(seconds=3),
+                published_at=now - timedelta(seconds=2),
+                attempts=1,
+            ),
+            OutboxEvent(
+                id=error_id,
+                aggregate_type="product",
+                aggregate_id="SKU-002",
+                event_type="price.changed",
+                payload={"payload": {"oldPrice": "200.00", "newPrice": "210.00"}},
+                created_at=now - timedelta(seconds=2),
+                attempts=2,
+                last_error="broker unavailable",
+            ),
+            OutboxEvent(
+                id=pending_id,
+                aggregate_type="product",
+                aggregate_id="SKU-003",
+                event_type="price.changed",
+                payload={"payload": {"oldPrice": "300.00", "newPrice": "310.00"}},
+                created_at=now - timedelta(seconds=1),
+            ),
+        ]
+    )
+    db_session.commit()
+
+    response = api_client.get("/outbox")
+    assert response.status_code == 200
+    body = response.json()
+    assert [UUID(item["id"]) for item in body] == [pending_id, error_id, published_id]
+    assert [item["status"] for item in body] == ["pending", "error", "published"]
+    assert body[1]["lastError"] == "broker unavailable"
+
+    limited = api_client.get("/outbox", params={"limit": 2})
+    assert limited.status_code == 200
+    assert [UUID(item["id"]) for item in limited.json()] == [pending_id, error_id]

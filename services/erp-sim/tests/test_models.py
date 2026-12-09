@@ -14,7 +14,7 @@ pytestmark = pytest.mark.integration
 def test_create_product(db_session: Session):
     product = Product(
         id="SKU-001",
-        name="Кофе в зернах, 1 кг",
+        name="Мяч футбольный, размер 5",
         price=Decimal("1299.00"),
         currency="RUB",
     )
@@ -32,7 +32,7 @@ def test_create_product(db_session: Session):
 def test_product_rejects_negative_price(db_session: Session):
     product = Product(
         id="SKU-002",
-        name="Чай черный, 500 г",
+        name="Коврик для фитнеса, 180 см",
         price=Decimal("-1.00"),
         currency="RUB",
     )
@@ -46,7 +46,7 @@ def test_product_rejects_negative_price(db_session: Session):
 def test_product_rejects_invalid_currency(db_session: Session):
     product = Product(
         id="SKU-003",
-        name="Какао, 250 г",
+        name="Скакалка скоростная, 3 м",
         price=Decimal("499.00"),
         currency="rub",
     )
@@ -60,7 +60,7 @@ def test_product_rejects_invalid_currency(db_session: Session):
 def test_product_rejects_zero_price_version(db_session: Session):
     product = Product(
         id="SKU-004",
-        name="Печенье, 300 г",
+        name="Эспандер кистевой",
         price=Decimal("299.00"),
         currency="RUB",
         price_version=0,

@@ -65,7 +65,7 @@ def sample_product(db_session: Session):
 
     product = Product(
         id="SKU-001",
-        name="Кофе в зернах, 1 кг",
+        name="Мяч футбольный, размер 5",
         price=Decimal("1299.00"),
         currency="RUB",
     )
