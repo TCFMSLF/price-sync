@@ -27,4 +27,5 @@ select = ["E", "F", "I", "UP", "B"]
 testpaths = ["services"]
 markers = [
     "integration: требует запущенных PostgreSQL и Kafka",
+    "debezium: требует запущенных PostgreSQL (wal_level=logical), Kafka и Debezium Kafka Connect",
 ]
