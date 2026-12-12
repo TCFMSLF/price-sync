@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
 import catalog.monitoring as monitoring_module
+from catalog.consumer import IncomingMessage, _seek_back
 from catalog.monitoring import (
     AlertThresholds,
     ConsumerLagSnapshot,
+    EndToEndLatencyTracker,
     LagHistoryTracker,
     PartitionLag,
     compute_latency_metrics,
@@ -11,7 +13,7 @@ from catalog.monitoring import (
     is_lag_growing,
     measure_consumer_lag,
 )
-from confluent_kafka import OFFSET_INVALID
+from confluent_kafka import OFFSET_INVALID, TopicPartition
 
 
 def test_compute_latency_metrics_calculates_avg_p95_p99_max():
@@ -23,6 +25,18 @@ def test_compute_latency_metrics_calculates_avg_p95_p99_max():
     assert metrics.p95_ms == 95
     assert metrics.p99_ms == 99
     assert metrics.max_ms == 100
+
+
+def test_e2e_latency_tracker_computes_metrics():
+    tracker = EndToEndLatencyTracker(maxlen=5)
+    metrics = tracker.record_many([10.0, 20.0, 30.0, 40.0, 50.0])
+
+    assert metrics is not None
+    assert metrics.sample_size == 5
+    assert metrics.avg_ms == 30.0
+    assert metrics.p95_ms == 50
+    assert metrics.p99_ms == 50
+    assert metrics.max_ms == 50
 
 
 def test_is_lag_growing_detects_consecutive_increases():
@@ -42,7 +56,7 @@ def test_lag_history_tracker_keeps_window():
     assert history == [2, 4, 9]
 
 
-def test_evaluate_alerts_respects_default_and_custom_thresholds():
+def test_evaluate_alerts_distinguishes_internal_and_e2e_p99_and_thresholds():
     lag = ConsumerLagSnapshot(
         topic="price-updates",
         consumer_group="catalog-price-sync",
@@ -53,6 +67,7 @@ def test_evaluate_alerts_respects_default_and_custom_thresholds():
 
     ok_alerts = evaluate_alerts(
         p99_latency_ms=200.0,
+        e2e_p99_latency_ms=150.0,
         lag_snapshot=lag,
         lag_history=[12, 12, 12],
         thresholds=AlertThresholds(),
@@ -61,6 +76,7 @@ def test_evaluate_alerts_respects_default_and_custom_thresholds():
 
     triggered = evaluate_alerts(
         p99_latency_ms=205.0,
+        e2e_p99_latency_ms=230.0,
         lag_snapshot=lag,
         lag_history=[2, 6, 12],
         thresholds=AlertThresholds(
@@ -70,15 +86,17 @@ def test_evaluate_alerts_respects_default_and_custom_thresholds():
             lag_growth_min_delta=1,
         ),
     )
-    codes = {alert.code for alert in triggered}
-    assert codes == {
-        "p99_latency_exceeded",
-        "consumer_lag_growing",
-        "consumer_lag_threshold_exceeded",
+    codes_to_metrics = {alert.code: alert.metric for alert in triggered}
+    assert codes_to_metrics == {
+        "p99_latency_exceeded": "internal_processing_p99_ms",
+        "p99_e2e_latency_exceeded": "end_to_end_api_p99_ms",
+        "consumer_lag_growing": "consumer_lag_growth",
+        "consumer_lag_threshold_exceeded": "consumer_lag_total",
     }
 
     relaxed = evaluate_alerts(
         p99_latency_ms=205.0,
+        e2e_p99_latency_ms=230.0,
         lag_snapshot=lag,
         lag_history=[2, 6, 12],
         thresholds=AlertThresholds(
@@ -89,6 +107,59 @@ def test_evaluate_alerts_respects_default_and_custom_thresholds():
         ),
     )
     assert relaxed == []
+
+
+def test_seek_back_exits_when_partition_assignment_lost():
+    class RevokedConsumer:
+        def __init__(self):
+            self.seek_calls = 0
+
+        def assignment(self):
+            return [TopicPartition("price-updates", 1)]
+
+        def seek(self, _tp):
+            self.seek_calls += 1
+
+    consumer = RevokedConsumer()
+    incoming = IncomingMessage(
+        topic="price-updates",
+        partition=0,
+        kafka_offset=5,
+        key="SKU-001",
+        value="{}",
+    )
+
+    ok = _seek_back(consumer, incoming, delay=0, max_attempts=5)
+
+    assert ok is False
+    assert consumer.seek_calls == 0
+
+
+def test_seek_back_stops_after_max_attempts_without_infinite_loop():
+    class FailingSeekConsumer:
+        def __init__(self):
+            self.seek_calls = 0
+
+        def assignment(self):
+            return [TopicPartition("price-updates", 0)]
+
+        def seek(self, _tp):
+            self.seek_calls += 1
+            raise RuntimeError("seek temporarily failed")
+
+    consumer = FailingSeekConsumer()
+    incoming = IncomingMessage(
+        topic="price-updates",
+        partition=0,
+        kafka_offset=5,
+        key="SKU-001",
+        value="{}",
+    )
+
+    ok = _seek_back(consumer, incoming, delay=0, max_attempts=3)
+
+    assert ok is False
+    assert consumer.seek_calls == 3
 
 
 def test_measure_consumer_lag_with_stub_consumer(monkeypatch):

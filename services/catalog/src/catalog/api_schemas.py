@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from catalog.models import Product
+from catalog.monitoring import AlertCode, AlertMetric
 
 
 class ProductOut(BaseModel):
@@ -71,12 +72,13 @@ class AlertThresholdsUpdate(BaseModel):
     lagGrowthMinDelta: int | None = Field(default=None, ge=1)
 
 
+class EndToEndSamplesIn(BaseModel):
+    latenciesMs: list[float] = Field(min_length=1, max_length=1000)
+
+
 class AlertOut(BaseModel):
-    code: Literal[
-        "p99_latency_exceeded",
-        "consumer_lag_growing",
-        "consumer_lag_threshold_exceeded",
-    ]
+    code: AlertCode
+    metric: AlertMetric
     severity: Literal["warning", "critical"]
     message: str
     currentValue: float
@@ -90,6 +92,8 @@ class MonitoringResponse(BaseModel):
     skipped: int
     failed: int
     latency: LatencyStats | None
+    processingLatency: LatencyStats | None
+    endToEndLatency: LatencyStats | None
     consumerLag: ConsumerLagOut | None
     lagHistory: list[int]
     thresholds: AlertThresholdsOut

@@ -46,3 +46,62 @@ def test_patch_price_reports_unchanged_price(monkeypatch):
 
     with pytest.raises(demo.PriceUnchanged):
         demo.patch_price("http://erp", "SKU-001", Decimal("900.00"), 1)
+
+
+def test_wait_for_catalog_verifies_sku_price_currency_and_version(monkeypatch):
+    demo = load_demo()
+    monkeypatch.setattr(
+        demo,
+        "request_json",
+        lambda *args, **kwargs: (
+            200,
+            {
+                "id": "SKU-001",
+                "price": "1550.00",
+                "currency": "RUB",
+                "priceVersion": 5,
+            },
+        ),
+    )
+
+    result = demo.wait_for_catalog(
+        "http://catalog",
+        "SKU-001",
+        5,
+        expected_price="1550.00",
+        expected_currency="RUB",
+        timeout=1.0,
+    )
+    assert result["price"] == "1550.00"
+
+
+@pytest.mark.parametrize(
+    "bad_body,expected_msg",
+    [
+        (
+            {"id": "SKU-999", "price": "1550.00", "currency": "RUB", "priceVersion": 5},
+            "неверный SKU",
+        ),
+        (
+            {"id": "SKU-001", "price": "1400.00", "currency": "RUB", "priceVersion": 5},
+            "цена для SKU-001 не совпала",
+        ),
+        (
+            {"id": "SKU-001", "price": "1550.00", "currency": "USD", "priceVersion": 5},
+            "неверную валюту",
+        ),
+    ],
+)
+def test_wait_for_catalog_rejects_mismatched_fields(monkeypatch, bad_body, expected_msg):
+    demo = load_demo()
+    monkeypatch.setattr(demo, "request_json", lambda *args, **kwargs: (200, bad_body))
+
+    with pytest.raises(demo.DemoError, match=expected_msg):
+        demo.wait_for_catalog(
+            "http://catalog",
+            "SKU-001",
+            5,
+            expected_price="1550.00",
+            expected_currency="RUB",
+            timeout=1.0,
+        )

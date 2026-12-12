@@ -91,7 +91,7 @@ def register_pages() -> None:
     @ui.page("/")
     async def catalog_page() -> None:
         ui.page_title("Онлайн-каталог — Price Sync")
-        tracker = CatalogPriceTracker(highlight_seconds=8.0)
+        tracker = CatalogPriceTracker(highlight_seconds=12.0)
         http_client = httpx.AsyncClient(base_url=settings.catalog_api_url, timeout=2.0)
         ui.context.client.on_disconnect(http_client.aclose)
 
@@ -116,7 +116,7 @@ def register_pages() -> None:
                     ui.label("Активные оповещения мониторинга")
                 alert_list = ui.column().classes("gap-1 text-sm text-red-800")
 
-            with ui.row().classes("w-full grid grid-cols-1 md:grid-cols-4 gap-4"):
+            with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-4 gap-4"):
                 with ui.card().classes("p-4"):
                     ui.label("Обработано событий").classes("text-xs text-gray-500")
                     processed_val = ui.label("—").classes("text-2xl font-bold")
@@ -124,17 +124,21 @@ def register_pages() -> None:
                         "text-xs text-gray-500"
                     )
                 with ui.card().classes("p-4"):
-                    ui.label("Задержка (Catalog DB)").classes("text-xs text-gray-500")
+                    ui.label("Задержка обработки (DB)").classes("text-xs text-gray-500")
                     latency_val = ui.label("—").classes("text-2xl font-bold")
                     latency_sub = ui.label("avg: — | p95: — | max: —").classes(
                         "text-xs text-gray-500"
+                    )
+                    e2e_sub = ui.label("Сквозная до API: нет замеров").classes(
+                        "text-xs text-blue-700 mt-1"
                     )
                 with ui.card().classes("p-4"):
                     ui.label("Consumer Lag").classes("text-xs text-gray-500")
                     lag_val = ui.label("—").classes("text-2xl font-bold")
                     lag_sub = ui.label("group: —").classes("text-xs text-gray-500")
+                    lag_hist_sub = ui.label("история: []").classes("text-xs text-gray-400")
                 with ui.card().classes("p-4"):
-                    ui.label("Пороги алертов").classes("text-xs text-gray-500")
+                    ui.label("Пороги алертов (DB и API)").classes("text-xs text-gray-500")
                     threshold_val = ui.label("p99 > 200 мс").classes("text-lg font-bold")
                     threshold_sub = ui.label("lag > 50").classes("text-xs text-gray-500")
 
@@ -254,16 +258,25 @@ def register_pages() -> None:
                     f"failed: {monitoring['failed']}"
                 )
 
-                latency = monitoring.get("latency")
-                if latency:
-                    latency_val.set_text(f"p99: {latency['p99Ms']} мс")
+                proc_latency = monitoring.get("processingLatency") or monitoring.get("latency")
+                if proc_latency:
+                    latency_val.set_text(f"p99: {proc_latency['p99Ms']} мс")
                     latency_sub.set_text(
-                        f"avg: {latency['avgMs']:.1f} мс | "
-                        f"p95: {latency['p95Ms']} мс | max: {latency['maxMs']} мс"
+                        f"avg: {proc_latency['avgMs']:.1f} мс | "
+                        f"p95: {proc_latency['p95Ms']} мс | max: {proc_latency['maxMs']} мс"
                     )
                 else:
                     latency_val.set_text("нет данных")
                     latency_sub.set_text("avg: — | p95: — | max: —")
+
+                e2e = monitoring.get("endToEndLatency")
+                if e2e:
+                    e2e_sub.set_text(
+                        f"Сквозная (API): p99 {e2e['p99Ms']} мс | "
+                        f"avg {e2e['avgMs']:.1f} мс | p95 {e2e['p95Ms']} мс"
+                    )
+                else:
+                    e2e_sub.set_text("Сквозная до API: нет замеров")
 
                 lag = monitoring.get("consumerLag")
                 if lag:
@@ -272,6 +285,9 @@ def register_pages() -> None:
                 else:
                     lag_val.set_text("н/д")
                     lag_sub.set_text("Kafka недоступна")
+
+                lag_hist = monitoring.get("lagHistory", [])
+                lag_hist_sub.set_text(f"история: {lag_hist[-5:]}")
 
                 thresholds = monitoring.get("thresholds", {})
                 threshold_val.set_text(f"p99 > {thresholds.get('p99LatencyMs', 200):.0f} мс")
@@ -286,7 +302,10 @@ def register_pages() -> None:
                     alert_card.set_visibility(True)
                     with alert_list:
                         for alert in alerts:
-                            ui.label(f"• [{alert['severity'].upper()}] {alert['message']}")
+                            ui.label(
+                                f"• [{alert['severity'].upper()} / {alert['metric']}] "
+                                f"{alert['message']}"
+                            )
                 else:
                     alert_card.set_visibility(False)
             except Exception as exc:
