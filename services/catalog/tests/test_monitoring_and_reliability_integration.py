@@ -4,10 +4,17 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from catalog import api as api_module
 from catalog.api import _default_lag_reader, _default_thresholds, app
 from catalog.consumer import consume_once
 from catalog.models import ProcessedEvent, Product
-from catalog.monitoring import ConsumerLagSnapshot, PartitionLag, measure_consumer_lag
+from catalog.monitoring import (
+    ConsumerLagSnapshot,
+    EndToEndLatencyTracker,
+    LagHistoryTracker,
+    PartitionLag,
+    measure_consumer_lag,
+)
 from catalog.schemas import PriceChangedEvent, PriceChangedPayload
 from confluent_kafka import OFFSET_INVALID, Consumer, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
@@ -90,6 +97,8 @@ def test_monitoring_api_and_configurable_thresholds(
     )
     if hasattr(app.state, "lag_tracker"):
         app.state.lag_tracker.clear()
+    if hasattr(app.state, "e2e_tracker"):
+        app.state.e2e_tracker.clear()
     app.state.alert_thresholds = _default_thresholds()
 
     try:
@@ -101,9 +110,11 @@ def test_monitoring_api_and_configurable_thresholds(
         third = api_client.get("/monitoring").json()
 
         assert third["status"] == "alert"
-        codes = {item["code"] for item in third["alerts"]}
-        assert "p99_latency_exceeded" in codes
-        assert "consumer_lag_growing" in codes
+        assert third["processingLatency"]["p99Ms"] == 250
+        assert third["endToEndLatency"] is None
+        codes = {item["code"]: item["metric"] for item in third["alerts"]}
+        assert codes["p99_latency_exceeded"] == "internal_processing_p99_ms"
+        assert codes["consumer_lag_growing"] == "consumer_lag_growth"
 
         updated = api_client.put(
             "/monitoring/alerts/config",
@@ -131,6 +142,101 @@ def test_monitoring_api_and_configurable_thresholds(
         app.state.alert_thresholds = _default_thresholds()
         if hasattr(app.state, "lag_tracker"):
             app.state.lag_tracker.clear()
+        if hasattr(app.state, "e2e_tracker"):
+            app.state.e2e_tracker.clear()
+
+
+def test_e2e_samples_endpoint_separates_internal_and_api_latency(
+    api_client: TestClient,
+    db_session: Session,
+    sample_product: Product,
+):
+    now = datetime.now(UTC)
+    db_session.add(
+        ProcessedEvent(
+            event_id=uuid4(),
+            product_id="SKU-001",
+            price_version=2,
+            occurred_at=now - timedelta(milliseconds=25),
+            processed_at=now,
+            latency_ms=25,
+            applied=True,
+        )
+    )
+    db_session.commit()
+
+    app.state.lag_reader = lambda: None
+    if hasattr(app.state, "e2e_tracker"):
+        app.state.e2e_tracker.clear()
+    app.state.alert_thresholds = _default_thresholds()
+
+    try:
+        posted = api_client.post(
+            "/monitoring/e2e-samples",
+            json={"latenciesMs": [180.0, 225.0, 240.0]},
+        )
+        assert posted.status_code == 200
+        assert posted.json()["p99Ms"] == 240
+
+        body = api_client.get("/monitoring").json()
+        assert body["processingLatency"]["p99Ms"] == 25
+        assert body["endToEndLatency"]["p99Ms"] == 240
+        assert body["status"] == "alert"
+        assert len(body["alerts"]) == 1
+        assert body["alerts"][0]["code"] == "p99_e2e_latency_exceeded"
+        assert body["alerts"][0]["metric"] == "end_to_end_api_p99_ms"
+    finally:
+        app.state.lag_reader = _default_lag_reader
+        app.state.alert_thresholds = _default_thresholds()
+        if hasattr(app.state, "e2e_tracker"):
+            app.state.e2e_tracker.clear()
+
+
+def test_background_lag_sampler_feeds_ui_with_record_lag_false(
+    session_factory: sessionmaker,
+    db_session: Session,
+    sample_product: Product,
+    monkeypatch,
+):
+    lags = iter([0, 4, 10, 10, 10])
+    app.state.lag_reader = lambda: ConsumerLagSnapshot(
+        topic="price-updates",
+        consumer_group="catalog-price-sync",
+        total_lag=next(lags, 10),
+        partitions=[PartitionLag(partition=0, current_offset=0, end_offset=10, lag=10)],
+        measured_at=datetime.now(UTC),
+    )
+    app.state.session_factory = session_factory
+    app.state.skip_init_db = True
+    app.state.lag_tracker = LagHistoryTracker(maxlen=20)
+    app.state.e2e_tracker = EndToEndLatencyTracker(maxlen=100)
+    app.state.alert_thresholds = _default_thresholds()
+    monkeypatch.setattr(api_module.settings, "lag_sample_interval_seconds", 0.02)
+
+    def override_get_session():
+        with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[api_module.get_session] = override_get_session
+    try:
+        with TestClient(app) as client:
+            deadline = time.monotonic() + 3.0
+            while len(app.state.lag_tracker.snapshot()) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            body = client.get("/monitoring", params={"record_lag": "false"}).json()
+            assert body["lagHistory"][:3] == [0, 4, 10]
+            codes = {item["code"] for item in body["alerts"]}
+            assert "consumer_lag_growing" in codes
+    finally:
+        app.dependency_overrides.clear()
+        app.state.lag_reader = _default_lag_reader
+        app.state.alert_thresholds = _default_thresholds()
+        app.state.skip_init_db = False
+        if hasattr(app.state, "session_factory"):
+            delattr(app.state, "session_factory")
+        app.state.lag_tracker.clear()
+        app.state.e2e_tracker.clear()
 
 
 def test_measure_consumer_lag_against_real_kafka(

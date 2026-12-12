@@ -121,7 +121,50 @@ def patch_price(erp_url, product_id, price, expected_version):
     raise DemoError("Не удалось изменить цену: конфликт версии не разрешён за 3 попытки")
 
 
-def wait_for_catalog(catalog_url, product_id, version, timeout=10.0):
+def _validate_catalog_item(
+    body,
+    product_id,
+    version,
+    expected_price=None,
+    expected_currency=None,
+):
+    actual_id = body.get("id")
+    if actual_id != product_id:
+        raise DemoError(f"Каталог вернул неверный SKU: ожидался {product_id}, получен {actual_id}")
+
+    actual_currency = body.get("currency")
+    if expected_currency is not None and actual_currency != expected_currency:
+        raise DemoError(
+            f"Каталог вернул неверную валюту для {product_id}: "
+            f"ожидалась {expected_currency}, получена {actual_currency}"
+        )
+
+    try:
+        current_version = int(body.get("priceVersion", 0))
+    except (TypeError, ValueError) as error:
+        raise DemoError(f"Каталог вернул некорректную версию: {_short_body(body)}") from error
+
+    if expected_price is not None and current_version == version:
+        try:
+            actual_price = Decimal(str(body.get("price")))
+            target_price = Decimal(str(expected_price))
+        except (InvalidOperation, TypeError, ValueError) as error:
+            raise DemoError(f"Каталог вернул некорректную цену: {_short_body(body)}") from error
+        if actual_price != target_price:
+            raise DemoError(
+                f"Каталог обновил версию до {version}, но цена для {product_id} не совпала: "
+                f"ожидалась {target_price:.2f}, получена {actual_price:.2f}"
+            )
+
+
+def wait_for_catalog(
+    catalog_url,
+    product_id,
+    version,
+    expected_price=None,
+    expected_currency=None,
+    timeout=10.0,
+):
     url = f"{catalog_url.rstrip('/')}/products/{product_id}"
     deadline = time.monotonic() + timeout
     last_status = None
@@ -137,6 +180,13 @@ def wait_for_catalog(catalog_url, product_id, version, timeout=10.0):
             except (TypeError, ValueError):
                 current_version = 0
             if current_version >= version:
+                _validate_catalog_item(
+                    body,
+                    product_id,
+                    version,
+                    expected_price=expected_price,
+                    expected_currency=expected_currency,
+                )
                 return body
 
         remaining = deadline - time.monotonic()
@@ -148,6 +198,19 @@ def wait_for_catalog(catalog_url, product_id, version, timeout=10.0):
         f"Каталог не обновился до версии {version} за {timeout:.1f} с; "
         f"последний ответ HTTP {last_status}: {_short_body(last_body)}"
     )
+
+
+def _report_e2e_samples(catalog_url, samples):
+    if not samples:
+        return
+    try:
+        request_json(
+            "POST",
+            f"{catalog_url.rstrip('/')}/monitoring/e2e-samples",
+            {"latenciesMs": [round(float(value), 2) for value in samples]},
+        )
+    except DemoError:
+        pass
 
 
 def summarize_ms(values):
@@ -189,10 +252,17 @@ def run_change(args):
     erp_commit_ms = (erp_committed - started) * 1000
     print("ERP: " + json.dumps(response, ensure_ascii=False))
 
-    catalog = wait_for_catalog(args.catalog_url, args.product, version)
+    catalog = wait_for_catalog(
+        args.catalog_url,
+        args.product,
+        version,
+        expected_price=response.get("newPrice"),
+        expected_currency=response.get("currency"),
+    )
     catalog_ready = time.monotonic()
     api_e2e_ms = (catalog_ready - erp_committed) * 1000
     total_ms = (catalog_ready - started) * 1000
+    _report_e2e_samples(args.catalog_url, [api_e2e_ms])
     print(
         f"Каталог: {json.dumps(catalog, ensure_ascii=False)}; "
         f"фиксация ERP={erp_commit_ms:.1f} мс, "
@@ -231,7 +301,13 @@ def run_measure(args):
 
         t_erp_committed = time.monotonic()
         version = _response_version(response)
-        wait_for_catalog(args.catalog_url, args.product, version)
+        wait_for_catalog(
+            args.catalog_url,
+            args.product,
+            version,
+            expected_price=response.get("newPrice"),
+            expected_currency=response.get("currency"),
+        )
         t_catalog_ready = time.monotonic()
 
         erp_ms = (t_erp_committed - t_start) * 1000
@@ -248,6 +324,7 @@ def run_measure(args):
 
     erp_summary = summarize_ms(erp_commit_samples)
     api_summary = summarize_ms(api_e2e_samples)
+    _report_e2e_samples(args.catalog_url, api_e2e_samples)
 
     status, body = request_json("GET", f"{args.catalog_url.rstrip('/')}/monitoring")
     if status == 404:
@@ -255,7 +332,7 @@ def run_measure(args):
     if status != 200 or not isinstance(body, dict):
         raise DemoError(f"Каталог вернул статистику HTTP {status}: {_short_body(body)}")
 
-    latency = body.get("latency")
+    latency = body.get("processingLatency") or body.get("latency")
     if not isinstance(latency, dict):
         raise DemoError("В статистике нет данных о задержке")
     required = {"p95Ms", "p99Ms", "avgMs", "maxMs", "sampleSize"}
@@ -267,11 +344,11 @@ def run_measure(args):
         "p99={p99Ms:.1f} мс, max={maxMs:.1f} мс, sampleSize={sampleSize}".format(**erp_summary)
     )
     print(
-        "ERP -> Catalog API: avg={avgMs:.1f} мс, p95={p95Ms:.1f} мс, "
+        "ERP -> Catalog API (E2E): avg={avgMs:.1f} мс, p95={p95Ms:.1f} мс, "
         "p99={p99Ms:.1f} мс, max={maxMs:.1f} мс, sampleSize={sampleSize}".format(**api_summary)
     )
     print(
-        "Catalog DB (occurredAt -> processed_at): "
+        "Catalog DB (внутр. обработка occurredAt -> processed_at): "
         "avg={avgMs:.1f} мс, p95={p95Ms} мс, p99={p99Ms} мс, "
         "max={maxMs} мс, sampleSize={sampleSize}".format(**latency)
     )

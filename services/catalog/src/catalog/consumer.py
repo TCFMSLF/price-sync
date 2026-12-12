@@ -139,20 +139,64 @@ def process_message(
     raise last_error
 
 
-def _seek_back(consumer, incoming: IncomingMessage, delay: float) -> None:
+def _is_partition_assigned(consumer, topic: str, partition: int) -> bool:
+    assignment_fn = getattr(consumer, "assignment", None)
+    if not callable(assignment_fn):
+        return True
+    try:
+        assigned = assignment_fn()
+    except Exception:
+        return True
+    if assigned is None:
+        return True
+    return any(tp.topic == topic and tp.partition == partition for tp in assigned)
+
+
+def _seek_back(
+    consumer,
+    incoming: IncomingMessage,
+    delay: float,
+    max_attempts: int | None = None,
+) -> bool:
+    attempts = settings.consumer_seek_max_attempts if max_attempts is None else max(1, max_attempts)
     topic_partition = TopicPartition(incoming.topic, incoming.partition, incoming.kafka_offset)
-    while True:
+    for attempt in range(1, attempts + 1):
+        if not _is_partition_assigned(consumer, incoming.topic, incoming.partition):
+            logger.warning(
+                "partition %s/%d is no longer assigned; skipping seek_back",
+                incoming.topic,
+                incoming.partition,
+            )
+            return False
         try:
             consumer.seek(topic_partition)
-            return
+            return True
         except Exception:
+            if not _is_partition_assigned(consumer, incoming.topic, incoming.partition):
+                logger.warning(
+                    "partition %s/%d lost assignment during seek_back",
+                    incoming.topic,
+                    incoming.partition,
+                )
+                return False
             logger.exception(
-                "seek failed for %s/%d/%d; retrying",
+                "seek failed for %s/%d/%d (attempt %d/%d)",
                 incoming.topic,
                 incoming.partition,
                 incoming.kafka_offset,
+                attempt,
+                attempts,
             )
-            time.sleep(delay)
+            if attempt < attempts:
+                time.sleep(delay)
+    logger.error(
+        "exhausted %d seek attempts for %s/%d/%d; continuing poll loop",
+        attempts,
+        incoming.topic,
+        incoming.partition,
+        incoming.kafka_offset,
+    )
+    return False
 
 
 def consume_once(

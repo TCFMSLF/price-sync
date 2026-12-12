@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -11,6 +13,7 @@ from catalog.api_schemas import (
     AlertThresholdsOut,
     AlertThresholdsUpdate,
     ConsumerLagOut,
+    EndToEndSamplesIn,
     LatencyStats,
     MonitoringResponse,
     PartitionLagOut,
@@ -23,11 +26,15 @@ from catalog.models import FailedEvent, ProcessedEvent, Product
 from catalog.monitoring import (
     AlertThresholds,
     ConsumerLagSnapshot,
+    EndToEndLatencyTracker,
     LagHistoryTracker,
+    LatencyMetrics,
     compute_latency_metrics,
     evaluate_alerts,
     measure_consumer_lag,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _default_thresholds() -> AlertThresholds:
@@ -47,16 +54,93 @@ def _default_lag_reader() -> ConsumerLagSnapshot | None:
     )
 
 
+def _metrics_to_latency_stats(metrics: LatencyMetrics | None) -> LatencyStats | None:
+    if metrics is None:
+        return None
+    return LatencyStats(
+        p95Ms=metrics.p95_ms,
+        p99Ms=metrics.p99_ms,
+        avgMs=metrics.avg_ms,
+        maxMs=metrics.max_ms,
+        sampleSize=metrics.sample_size,
+    )
+
+
+def _compute_stats(session: Session) -> tuple[int, int, int, LatencyStats | None]:
+    processed = session.scalar(select(func.count()).select_from(ProcessedEvent)) or 0
+    applied = (
+        session.scalar(
+            select(func.count()).select_from(ProcessedEvent).where(ProcessedEvent.applied.is_(True))
+        )
+        or 0
+    )
+    failed = session.scalar(select(func.count()).select_from(FailedEvent)) or 0
+
+    latencies = session.scalars(
+        select(ProcessedEvent.latency_ms)
+        .order_by(ProcessedEvent.processed_at.desc())
+        .limit(settings.latency_window_size)
+    ).all()
+
+    latency = _metrics_to_latency_stats(compute_latency_metrics(latencies))
+    return processed, applied, failed, latency
+
+
+async def _lag_sampling_loop(app: FastAPI) -> None:
+    while True:
+        try:
+            lag_snapshot = await asyncio.to_thread(app.state.lag_reader)
+            if lag_snapshot is not None:
+                lag_history = app.state.lag_tracker.record(lag_snapshot.total_lag)
+                processing_p99: float | None = None
+                session_factory = getattr(app.state, "session_factory", SessionLocal)
+                try:
+                    with session_factory() as session:
+                        _, _, _, processing_latency = _compute_stats(session)
+                        if processing_latency is not None:
+                            processing_p99 = float(processing_latency.p99Ms)
+                except Exception as db_exc:
+                    logger.debug("background stats query skipped: %s", db_exc)
+
+                e2e_metrics = app.state.e2e_tracker.metrics()
+                evaluate_alerts(
+                    p99_latency_ms=processing_p99,
+                    e2e_p99_latency_ms=(
+                        float(e2e_metrics.p99_ms) if e2e_metrics is not None else None
+                    ),
+                    lag_snapshot=lag_snapshot,
+                    lag_history=lag_history,
+                    thresholds=app.state.alert_thresholds,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("background lag sampling failed: %s", exc)
+        await asyncio.sleep(max(0.01, settings.lag_sample_interval_seconds))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
+    if not getattr(app.state, "skip_init_db", False):
+        init_db()
     if not hasattr(app.state, "lag_tracker"):
         app.state.lag_tracker = LagHistoryTracker(maxlen=settings.lag_history_window_size)
+    if not hasattr(app.state, "e2e_tracker"):
+        app.state.e2e_tracker = EndToEndLatencyTracker(maxlen=settings.latency_window_size)
     if not hasattr(app.state, "alert_thresholds"):
         app.state.alert_thresholds = _default_thresholds()
     if not hasattr(app.state, "lag_reader"):
         app.state.lag_reader = _default_lag_reader
-    yield
+
+    sampler_task = asyncio.create_task(_lag_sampling_loop(app))
+    try:
+        yield
+    finally:
+        sampler_task.cancel()
+        try:
+            await sampler_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="Catalog", version="0.1.0", lifespan=lifespan)
@@ -76,6 +160,12 @@ def _get_lag_tracker(request: Request) -> LagHistoryTracker:
     return request.app.state.lag_tracker
 
 
+def _get_e2e_tracker(request: Request) -> EndToEndLatencyTracker:
+    if not hasattr(request.app.state, "e2e_tracker"):
+        request.app.state.e2e_tracker = EndToEndLatencyTracker(maxlen=settings.latency_window_size)
+    return request.app.state.e2e_tracker
+
+
 def _get_alert_thresholds(request: Request) -> AlertThresholds:
     if not hasattr(request.app.state, "alert_thresholds"):
         request.app.state.alert_thresholds = _default_thresholds()
@@ -86,35 +176,6 @@ def _get_lag_reader(request: Request) -> Callable[[], ConsumerLagSnapshot | None
     if not hasattr(request.app.state, "lag_reader"):
         request.app.state.lag_reader = _default_lag_reader
     return request.app.state.lag_reader
-
-
-def _compute_stats(session: Session) -> tuple[int, int, int, LatencyStats | None]:
-    processed = session.scalar(select(func.count()).select_from(ProcessedEvent)) or 0
-    applied = (
-        session.scalar(
-            select(func.count()).select_from(ProcessedEvent).where(ProcessedEvent.applied.is_(True))
-        )
-        or 0
-    )
-    failed = session.scalar(select(func.count()).select_from(FailedEvent)) or 0
-
-    latencies = session.scalars(
-        select(ProcessedEvent.latency_ms)
-        .order_by(ProcessedEvent.processed_at.desc())
-        .limit(settings.latency_window_size)
-    ).all()
-
-    metrics = compute_latency_metrics(latencies)
-    latency = None
-    if metrics is not None:
-        latency = LatencyStats(
-            p95Ms=metrics.p95_ms,
-            p99Ms=metrics.p99_ms,
-            avgMs=metrics.avg_ms,
-            maxMs=metrics.max_ms,
-            sampleSize=metrics.sample_size,
-        )
-    return processed, applied, failed, latency
 
 
 def _thresholds_to_out(thresholds: AlertThresholds) -> AlertThresholdsOut:
@@ -157,6 +218,16 @@ def get_stats(session: SessionDep) -> StatsResponse:
     )
 
 
+@app.post("/monitoring/e2e-samples", response_model=LatencyStats | None)
+def record_e2e_samples(
+    payload: EndToEndSamplesIn,
+    request: Request,
+) -> LatencyStats | None:
+    tracker = _get_e2e_tracker(request)
+    metrics = tracker.record_many(payload.latenciesMs)
+    return _metrics_to_latency_stats(metrics)
+
+
 @app.get("/monitoring/alerts/config", response_model=AlertThresholdsOut)
 def get_alert_config(request: Request) -> AlertThresholdsOut:
     return _thresholds_to_out(_get_alert_thresholds(request))
@@ -185,7 +256,8 @@ def get_monitoring(
     request: Request,
     record_lag: bool = True,
 ) -> MonitoringResponse:
-    processed, applied, failed, latency = _compute_stats(session)
+    processed, applied, failed, processing_latency = _compute_stats(session)
+    e2e_latency = _metrics_to_latency_stats(_get_e2e_tracker(request).metrics())
     thresholds = _get_alert_thresholds(request)
     tracker = _get_lag_tracker(request)
     lag_snapshot = _get_lag_reader(request)()
@@ -212,7 +284,8 @@ def get_monitoring(
         consumer_lag_out = None
 
     alerts = evaluate_alerts(
-        p99_latency_ms=latency.p99Ms if latency is not None else None,
+        p99_latency_ms=processing_latency.p99Ms if processing_latency is not None else None,
+        e2e_p99_latency_ms=float(e2e_latency.p99Ms) if e2e_latency is not None else None,
         lag_snapshot=lag_snapshot,
         lag_history=lag_history,
         thresholds=thresholds,
@@ -224,13 +297,16 @@ def get_monitoring(
         applied=applied,
         skipped=processed - applied,
         failed=failed,
-        latency=latency,
+        latency=processing_latency,
+        processingLatency=processing_latency,
+        endToEndLatency=e2e_latency,
         consumerLag=consumer_lag_out,
         lagHistory=lag_history,
         thresholds=_thresholds_to_out(thresholds),
         alerts=[
             AlertOut(
                 code=a.code,
+                metric=a.metric,
                 severity=a.severity,
                 message=a.message,
                 currentValue=a.current_value,

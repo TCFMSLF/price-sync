@@ -11,6 +11,19 @@ from confluent_kafka import OFFSET_INVALID, Consumer, TopicPartition
 
 logger = logging.getLogger(__name__)
 
+AlertCode = Literal[
+    "p99_latency_exceeded",
+    "p99_e2e_latency_exceeded",
+    "consumer_lag_growing",
+    "consumer_lag_threshold_exceeded",
+]
+AlertMetric = Literal[
+    "internal_processing_p99_ms",
+    "end_to_end_api_p99_ms",
+    "consumer_lag_growth",
+    "consumer_lag_total",
+]
+
 
 @dataclass(frozen=True)
 class LatencyMetrics:
@@ -48,11 +61,8 @@ class AlertThresholds:
 
 @dataclass(frozen=True)
 class AlertItem:
-    code: Literal[
-        "p99_latency_exceeded",
-        "consumer_lag_growing",
-        "consumer_lag_threshold_exceeded",
-    ]
+    code: AlertCode
+    metric: AlertMetric
     severity: Literal["warning", "critical"]
     message: str
     current_value: float
@@ -77,6 +87,26 @@ def compute_latency_metrics(latencies: Sequence[int | float]) -> LatencyMetrics 
         max_ms=int(round(values[-1])),
         sample_size=len(values),
     )
+
+
+class EndToEndLatencyTracker:
+    def __init__(self, maxlen: int = 100) -> None:
+        self._samples: deque[float] = deque(maxlen=max(1, maxlen))
+        self._lock = Lock()
+
+    def record_many(self, latencies_ms: Sequence[float]) -> LatencyMetrics | None:
+        with self._lock:
+            for value in latencies_ms:
+                self._samples.append(max(0.0, float(value)))
+            return compute_latency_metrics(list(self._samples))
+
+    def metrics(self) -> LatencyMetrics | None:
+        with self._lock:
+            return compute_latency_metrics(list(self._samples))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._samples.clear()
 
 
 def measure_consumer_lag(
@@ -185,6 +215,7 @@ def is_lag_growing(
 def evaluate_alerts(
     *,
     p99_latency_ms: float | None,
+    e2e_p99_latency_ms: float | None = None,
     lag_snapshot: ConsumerLagSnapshot | None,
     lag_history: Sequence[int],
     thresholds: AlertThresholds,
@@ -194,16 +225,32 @@ def evaluate_alerts(
     if p99_latency_ms is not None and p99_latency_ms > thresholds.p99_latency_ms:
         alert = AlertItem(
             code="p99_latency_exceeded",
+            metric="internal_processing_p99_ms",
             severity="critical",
             message=(
-                f"p99 latency {p99_latency_ms:.1f} ms exceeded threshold "
-                f"{thresholds.p99_latency_ms:.1f} ms"
+                f"Internal processing p99 latency {p99_latency_ms:.1f} ms exceeded "
+                f"threshold {thresholds.p99_latency_ms:.1f} ms"
             ),
             current_value=float(p99_latency_ms),
             threshold=float(thresholds.p99_latency_ms),
         )
         alerts.append(alert)
-        logger.warning("ALERT [%s] %s", alert.code, alert.message)
+        logger.warning("ALERT [%s/%s] %s", alert.code, alert.metric, alert.message)
+
+    if e2e_p99_latency_ms is not None and e2e_p99_latency_ms > thresholds.p99_latency_ms:
+        alert = AlertItem(
+            code="p99_e2e_latency_exceeded",
+            metric="end_to_end_api_p99_ms",
+            severity="critical",
+            message=(
+                f"End-to-end Catalog API p99 latency {e2e_p99_latency_ms:.1f} ms exceeded "
+                f"threshold {thresholds.p99_latency_ms:.1f} ms"
+            ),
+            current_value=float(e2e_p99_latency_ms),
+            threshold=float(thresholds.p99_latency_ms),
+        )
+        alerts.append(alert)
+        logger.warning("ALERT [%s/%s] %s", alert.code, alert.metric, alert.message)
 
     if lag_snapshot is not None:
         growing, delta = is_lag_growing(
@@ -214,6 +261,7 @@ def evaluate_alerts(
         if growing:
             alert = AlertItem(
                 code="consumer_lag_growing",
+                metric="consumer_lag_growth",
                 severity="warning",
                 message=(
                     f"Consumer lag grew by +{delta} messages "
@@ -223,11 +271,12 @@ def evaluate_alerts(
                 threshold=float(thresholds.lag_growth_min_delta),
             )
             alerts.append(alert)
-            logger.warning("ALERT [%s] %s", alert.code, alert.message)
+            logger.warning("ALERT [%s/%s] %s", alert.code, alert.metric, alert.message)
 
         if lag_snapshot.total_lag > thresholds.consumer_lag_threshold:
             alert = AlertItem(
                 code="consumer_lag_threshold_exceeded",
+                metric="consumer_lag_total",
                 severity="critical",
                 message=(
                     f"Consumer lag {lag_snapshot.total_lag} exceeded threshold "
@@ -237,6 +286,6 @@ def evaluate_alerts(
                 threshold=float(thresholds.consumer_lag_threshold),
             )
             alerts.append(alert)
-            logger.warning("ALERT [%s] %s", alert.code, alert.message)
+            logger.warning("ALERT [%s/%s] %s", alert.code, alert.metric, alert.message)
 
     return alerts
