@@ -1,10 +1,12 @@
 import json
 import os
+import subprocess
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
 
@@ -33,7 +35,8 @@ KAFKA_BOOTSTRAP = "localhost:9092"
 TOPIC = "price-updates"
 CONNECT_URL = "http://localhost:8083"
 CONNECTOR_NAME = "erp-outbox-connector"
-SCHEMA_PATH = Path(__file__).resolve().parents[3] / "contracts" / "price-changed.schema.json"
+ROOT = Path(__file__).resolve().parents[3]
+SCHEMA_PATH = ROOT / "contracts" / "price-changed.schema.json"
 
 
 def _require_debezium() -> None:
@@ -96,7 +99,38 @@ def temp_sku(erp_live_engine: Engine) -> Iterator[str]:
             session.commit()
 
 
-def _open_tail_consumer(topic: str = TOPIC) -> Consumer:
+def _docker_compose(*args: str) -> None:
+    subprocess.run(
+        ["docker", "compose", "--profile", "debezium", *args],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _get_end_offsets(topic: str = TOPIC) -> list[TopicPartition]:
+    consumer = Consumer(
+        {
+            "bootstrap.servers": KAFKA_BOOTSTRAP,
+            "group.id": f"debezium-offset-{uuid4()}",
+            "enable.auto.commit": False,
+        }
+    )
+    try:
+        metadata = consumer.list_topics(topic, timeout=10)
+        topic_meta = metadata.topics.get(topic)
+        assert topic_meta is not None and topic_meta.error is None
+        partitions = []
+        for pid in sorted(topic_meta.partitions.keys()):
+            _, high = consumer.get_watermark_offsets(TopicPartition(topic, pid), timeout=10)
+            partitions.append(TopicPartition(topic, pid, max(0, high)))
+        return partitions
+    finally:
+        consumer.close()
+
+
+def _open_consumer_at(partitions: list[TopicPartition]) -> Consumer:
     consumer = Consumer(
         {
             "bootstrap.servers": KAFKA_BOOTSTRAP,
@@ -104,15 +138,58 @@ def _open_tail_consumer(topic: str = TOPIC) -> Consumer:
             "enable.auto.commit": False,
         }
     )
-    metadata = consumer.list_topics(topic, timeout=10)
-    topic_meta = metadata.topics.get(topic)
-    assert topic_meta is not None and topic_meta.error is None
-    partitions = []
-    for pid in sorted(topic_meta.partitions.keys()):
-        _, high = consumer.get_watermark_offsets(TopicPartition(topic, pid), timeout=10)
-        partitions.append(TopicPartition(topic, pid, max(0, high)))
     consumer.assign(partitions)
     return consumer
+
+
+def _open_tail_consumer(topic: str = TOPIC) -> Consumer:
+    return _open_consumer_at(_get_end_offsets(topic))
+
+
+def _wait_kafka_ready(topic: str = TOPIC, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        consumer = Consumer(
+            {
+                "bootstrap.servers": KAFKA_BOOTSTRAP,
+                "group.id": f"debezium-probe-{uuid4()}",
+                "enable.auto.commit": False,
+            }
+        )
+        try:
+            metadata = consumer.list_topics(topic, timeout=5)
+            topic_meta = metadata.topics.get(topic)
+            if topic_meta is not None and topic_meta.error is None and bool(topic_meta.partitions):
+                return
+        except Exception:
+            pass
+        finally:
+            consumer.close()
+        time.sleep(0.5)
+    raise AssertionError(f"Kafka топик {topic} не стал доступен за {timeout:.1f} с")
+
+
+def _wait_connector_running(timeout: float = 90.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last_error: str | None = None
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(f"{CONNECT_URL}/connectors/{CONNECTOR_NAME}/status", timeout=5) as resp:
+                status_body = json.loads(resp.read().decode("utf-8"))
+            tasks = status_body.get("tasks", [])
+            if (
+                status_body.get("connector", {}).get("state") == "RUNNING"
+                and tasks
+                and all(t.get("state") == "RUNNING" for t in tasks)
+            ):
+                return status_body
+            last_error = json.dumps(status_body, ensure_ascii=False)
+        except (URLError, HTTPError, OSError, ValueError) as exc:
+            last_error = str(exc)
+        time.sleep(0.5)
+    raise AssertionError(
+        f"Коннектор {CONNECTOR_NAME} не перешёл в RUNNING за {timeout:.1f} с: {last_error}"
+    )
 
 
 def _collect_events_until(
@@ -274,18 +351,7 @@ def test_debezium_recovers_after_connector_restart(
     with urlopen(req, timeout=10) as resp:
         assert resp.status in (200, 202, 204)
 
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline:
-        with urlopen(f"{CONNECT_URL}/connectors/{CONNECTOR_NAME}/status", timeout=10) as resp:
-            status_body = json.loads(resp.read().decode("utf-8"))
-        tasks = status_body.get("tasks", [])
-        if status_body.get("connector", {}).get("state") == "RUNNING" and all(
-            t.get("state") == "RUNNING" for t in tasks
-        ):
-            break
-        time.sleep(0.5)
-    else:
-        raise AssertionError("Коннектор не вернулся в RUNNING после перезапуска")
+    _wait_connector_running(timeout=30.0)
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     erp_factory = sessionmaker(bind=erp_live_engine, expire_on_commit=False)
@@ -306,3 +372,118 @@ def test_debezium_recovers_after_connector_restart(
         jsonschema.validate(instance=parsed, schema=schema)
     finally:
         consumer.close()
+
+
+def test_debezium_recovers_after_kafka_connect_container_restart(
+    erp_live_engine: Engine,
+    temp_sku: str,
+):
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    erp_factory = sessionmaker(bind=erp_live_engine, expire_on_commit=False)
+    start_offsets = _get_end_offsets()
+
+    try:
+        _docker_compose("stop", "kafka-connect")
+        with erp_factory() as session:
+            result = change_price(
+                session=session,
+                product_id=temp_sku,
+                new_price=Decimal("1444.00"),
+                expected_version=1,
+                correlation_id=uuid4(),
+            )
+        _docker_compose("start", "kafka-connect")
+        _wait_connector_running(timeout=90.0)
+    finally:
+        _docker_compose("start", "kafka-connect")
+
+    consumer = _open_consumer_at(start_offsets)
+    try:
+        _, (key, raw_value, _, _) = _collect_events_until(
+            consumer, str(result.event_id), timeout=30.0
+        )
+        assert key == temp_sku
+        parsed = json.loads(raw_value)
+        jsonschema.validate(instance=parsed, schema=schema)
+        PriceChangedEvent.model_validate_json(raw_value)
+    finally:
+        consumer.close()
+
+
+def test_debezium_delivers_after_kafka_outage_and_deduplicates(
+    erp_live_engine: Engine,
+    catalog_test_engine: Engine,
+    temp_sku: str,
+):
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    erp_factory = sessionmaker(bind=erp_live_engine, expire_on_commit=False)
+    catalog_factory = sessionmaker(bind=catalog_test_engine, expire_on_commit=False)
+
+    with catalog_factory() as cat_session:
+        cat_session.add(
+            CatalogProduct(
+                id=temp_sku,
+                name="Тест Debezium",
+                price=Decimal("1000.00"),
+                currency="RUB",
+                price_version=1,
+            )
+        )
+        cat_session.commit()
+
+    start_offsets = _get_end_offsets()
+    consumer: Consumer | None = None
+    try:
+        try:
+            _docker_compose("stop", "kafka")
+            with erp_factory() as session:
+                result = change_price(
+                    session=session,
+                    product_id=temp_sku,
+                    new_price=Decimal("1666.00"),
+                    expected_version=1,
+                    correlation_id=uuid4(),
+                )
+            time.sleep(1.5)
+            _docker_compose("start", "kafka")
+            _wait_kafka_ready(timeout=60.0)
+            _wait_connector_running(timeout=60.0)
+        finally:
+            _docker_compose("start", "kafka")
+
+        consumer = _open_consumer_at(start_offsets)
+        _, (key, raw_value, partition, offset) = _collect_events_until(
+            consumer, str(result.event_id), timeout=60.0
+        )
+        assert key == temp_sku
+        parsed = json.loads(raw_value)
+        jsonschema.validate(instance=parsed, schema=schema)
+        PriceChangedEvent.model_validate_json(raw_value)
+
+        incoming = IncomingMessage(
+            topic=TOPIC,
+            partition=partition,
+            kafka_offset=offset,
+            key=key,
+            value=raw_value,
+        )
+        first = process_message(catalog_factory, incoming, max_attempts=1, retry_delay=0.0)
+        assert first.status == "applied"
+
+        duplicate = process_message(catalog_factory, incoming, max_attempts=1, retry_delay=0.0)
+        assert duplicate.status == "duplicate"
+
+        with catalog_factory() as cat_session:
+            product = cat_session.get(CatalogProduct, temp_sku)
+            assert product is not None
+            assert product.price == Decimal("1666.00")
+            assert product.price_version == 2
+    finally:
+        if consumer is not None:
+            consumer.close()
+        with catalog_factory() as cat_session:
+            cat_session.execute(
+                delete(CatalogProcessedEvent).where(CatalogProcessedEvent.product_id == temp_sku)
+            )
+            cat_session.execute(delete(CatalogProduct).where(CatalogProduct.id == temp_sku))
+            cat_session.commit()
