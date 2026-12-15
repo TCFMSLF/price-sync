@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 from catalog import api as api_module
 from catalog.api import _default_lag_reader, _default_thresholds, app
-from catalog.consumer import consume_once
+from catalog.config import settings
+from catalog.consumer import consume_once, run_forever
 from catalog.models import ProcessedEvent, Product
 from catalog.monitoring import (
     ConsumerLagSnapshot,
@@ -488,3 +489,126 @@ def test_consumer_recovers_after_temporary_postgres_outage(
         assert product.price_version == 2
     finally:
         consumer.close()
+
+
+def test_run_forever_recreates_consumer_after_seek_failure_on_two_sequential_events(
+    session_factory: sessionmaker,
+    db_session: Session,
+    sample_product: Product,
+    kafka_topic: str,
+    monkeypatch,
+):
+    event_1 = _make_event("SKU-001", 2, "1299.00", "1100.00")
+    event_2 = _make_event("SKU-001", 3, "1100.00", "1250.00")
+    _publish(kafka_topic, event_1, partition=0)
+    _publish(kafka_topic, event_2, partition=0)
+
+    group_id = f"seek-recreate-{uuid4()}"
+
+    def _raw_consumer(suffix: str) -> Consumer:
+        consumer = Consumer(
+            {
+                "bootstrap.servers": BOOTSTRAP,
+                "group.id": group_id,
+                "client.id": f"{group_id}-{suffix}",
+                "auto.offset.reset": "earliest",
+                "enable.auto.commit": False,
+                "enable.auto.offset.store": False,
+            }
+        )
+        consumer.subscribe([kafka_topic])
+        return consumer
+
+    class FailingSeekProxy:
+        def __init__(self, inner: Consumer) -> None:
+            self._inner = inner
+            self.seek_calls = 0
+            self.closed = False
+
+        def poll(self, timeout: float = 1.0):
+            return self._inner.poll(timeout)
+
+        def commit(self, *args, **kwargs):
+            return self._inner.commit(*args, **kwargs)
+
+        def assignment(self):
+            return self._inner.assignment()
+
+        def seek(self, _tp):
+            self.seek_calls += 1
+            raise RuntimeError("simulated seek failure")
+
+        def close(self) -> None:
+            self.closed = True
+            self._inner.close()
+
+    class StoppingProxy:
+        def __init__(self, inner: Consumer) -> None:
+            self._inner = inner
+            self.commits = 0
+            self.closed = False
+            self.deadline = time.monotonic() + 20.0
+
+        def poll(self, timeout: float = 1.0):
+            if self.commits >= 2 or time.monotonic() > self.deadline:
+                raise KeyboardInterrupt
+            return self._inner.poll(timeout)
+
+        def commit(self, *args, **kwargs):
+            res = self._inner.commit(*args, **kwargs)
+            self.commits += 1
+            return res
+
+        def assignment(self):
+            return self._inner.assignment()
+
+        def seek(self, tp):
+            return self._inner.seek(tp)
+
+        def close(self) -> None:
+            self.closed = True
+            self._inner.close()
+
+    fail_first_db = [True]
+
+    def flaky_session_factory():
+        if fail_first_db[0]:
+            fail_first_db[0] = False
+            raise OperationalError("SELECT 1", {}, Exception("temporary db outage"))
+        return session_factory()
+
+    created: list = []
+
+    def factory():
+        if not created:
+            c1 = FailingSeekProxy(_raw_consumer("c1"))
+            created.append(c1)
+            return c1
+        c2 = StoppingProxy(_raw_consumer("c2"))
+        created.append(c2)
+        return c2
+
+    monkeypatch.setattr(settings, "consumer_max_attempts", 1)
+    monkeypatch.setattr(settings, "consumer_retry_delay_seconds", 0.0)
+    monkeypatch.setattr(settings, "consumer_poll_timeout_seconds", 0.2)
+    monkeypatch.setattr(settings, "consumer_seek_max_attempts", 3)
+
+    run_forever(factory, flaky_session_factory)
+
+    assert len(created) == 2
+    c1, c2 = created
+    assert c1.seek_calls == 3
+    assert c1.closed is True
+    assert c2.commits == 2
+    assert c2.closed is True
+
+    db_session.expire_all()
+    processed_count = db_session.scalar(select(func.count()).select_from(ProcessedEvent))
+    assert processed_count == 2
+    assert db_session.get(ProcessedEvent, event_1.eventId) is not None
+    assert db_session.get(ProcessedEvent, event_2.eventId) is not None
+
+    product = db_session.get(Product, "SKU-001")
+    assert product is not None
+    assert product.price == Decimal("1250.00")
+    assert product.price_version == 3

@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 ERROR_LIMIT = 2000
 
 
+class SeekBackError(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class IncomingMessage:
     topic: str
@@ -190,7 +194,7 @@ def _seek_back(
             if attempt < attempts:
                 time.sleep(delay)
     logger.error(
-        "exhausted %d seek attempts for %s/%d/%d; continuing poll loop",
+        "exhausted %d seek attempts for %s/%d/%d",
         attempts,
         incoming.topic,
         incoming.partition,
@@ -233,7 +237,7 @@ def consume_once(
             retry_delay=delay,
         )
         consumer.commit(message=message, asynchronous=False)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "failed to process or commit %s/%d/%d; offset not committed",
             incoming.topic,
@@ -241,7 +245,12 @@ def consume_once(
             incoming.kafka_offset,
         )
         time.sleep(delay)
-        _seek_back(consumer, incoming, delay)
+        if not _seek_back(consumer, incoming, delay):
+            if _is_partition_assigned(consumer, incoming.topic, incoming.partition):
+                raise SeekBackError(
+                    f"failed to seek back to {incoming.topic}/{incoming.partition}/"
+                    f"{incoming.kafka_offset}"
+                ) from exc
         return None
 
     return result
@@ -291,6 +300,13 @@ def run_forever(consumer_factory: Callable[[], Consumer], session_factory: sessi
                     session_factory,
                     timeout=settings.consumer_poll_timeout_seconds,
                 )
+            except SeekBackError:
+                logger.exception("seek_back failed while partition assigned; recreating consumer")
+                consumer.close()
+                consumer = consumer_factory()
+                last_progress = time.monotonic()
+                time.sleep(settings.consumer_retry_delay_seconds)
+                continue
             except Exception:
                 logger.exception("consumer loop error; retrying")
                 time.sleep(settings.consumer_retry_delay_seconds)

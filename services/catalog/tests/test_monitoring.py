@@ -1,7 +1,10 @@
 from types import SimpleNamespace
+from uuid import uuid4
 
+import catalog.consumer as consumer_module
 import catalog.monitoring as monitoring_module
-from catalog.consumer import IncomingMessage, _seek_back
+from catalog.config import settings
+from catalog.consumer import IncomingMessage, ProcessMessageResult, _seek_back, run_forever
 from catalog.monitoring import (
     AlertThresholds,
     ConsumerLagSnapshot,
@@ -160,6 +163,100 @@ def test_seek_back_stops_after_max_attempts_without_infinite_loop():
 
     assert ok is False
     assert consumer.seek_calls == 3
+
+
+def test_run_forever_recreates_consumer_on_seek_back_failure_two_events(monkeypatch):
+    class FakeMsg:
+        def __init__(self, offset: int):
+            self._offset = offset
+
+        def error(self):
+            return None
+
+        def topic(self):
+            return "price-updates"
+
+        def partition(self):
+            return 0
+
+        def offset(self):
+            return self._offset
+
+        def key(self):
+            return b"SKU-001"
+
+        def value(self):
+            return b"{}"
+
+    class FailingSeekConsumer:
+        def __init__(self):
+            self.messages = [FakeMsg(0), FakeMsg(1)]
+            self.seek_calls = 0
+            self.closed = False
+            self.commits = []
+
+        def poll(self, _timeout: float):
+            if self.messages:
+                return self.messages.pop(0)
+            return None
+
+        def assignment(self):
+            return [TopicPartition("price-updates", 0)]
+
+        def seek(self, _tp):
+            self.seek_calls += 1
+            raise RuntimeError("seek failed")
+
+        def commit(self, message, asynchronous=False):
+            self.commits.append(message.offset())
+
+        def close(self):
+            self.closed = True
+
+    class RecoveredConsumer:
+        def __init__(self):
+            self.messages = [FakeMsg(0), FakeMsg(1)]
+            self.closed = False
+            self.commits = []
+
+        def poll(self, _timeout: float):
+            if self.messages:
+                return self.messages.pop(0)
+            raise KeyboardInterrupt
+
+        def commit(self, message, asynchronous=False):
+            self.commits.append(message.offset())
+
+        def close(self):
+            self.closed = True
+
+    processed_offsets = []
+    fail_first = [True]
+
+    def fake_process(_sf, incoming, max_attempts, retry_delay):
+        if fail_first[0]:
+            fail_first[0] = False
+            raise RuntimeError("db error on first event")
+        processed_offsets.append(incoming.kafka_offset)
+        return ProcessMessageResult(event_id=uuid4(), status="applied")
+
+    c1 = FailingSeekConsumer()
+    c2 = RecoveredConsumer()
+    factory = iter([c1, c2]).__next__
+
+    monkeypatch.setattr(consumer_module, "process_message", fake_process)
+    monkeypatch.setattr(consumer_module.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(settings, "consumer_retry_delay_seconds", 0.0)
+    monkeypatch.setattr(settings, "consumer_seek_max_attempts", 3)
+
+    run_forever(factory, object())
+
+    assert c1.seek_calls == 3
+    assert c1.closed is True
+    assert c1.commits == []
+    assert c2.closed is True
+    assert processed_offsets == [0, 1]
+    assert c2.commits == [0, 1]
 
 
 def test_measure_consumer_lag_with_stub_consumer(monkeypatch):
